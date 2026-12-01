@@ -253,6 +253,16 @@ func (c *Cache) evictLocked() {
 // Зачем: чтобы прогрев канала не тратился на фиктивное имя, а переспрашивал
 // то, что вот-вот протухнет и что клиенты реально запрашивают.
 func (c *Cache) Expiring(within, activeWithin time.Duration, limit int) []string {
+	return c.expiringKeys("", within, activeWithin, limit)
+}
+
+// ExpiringForServer — то же самое, но только для записей этого апстрима.
+// Прогрев канала обязан обновлять собственный слот кэша и не трогать чужие.
+func (c *Cache) ExpiringForServer(server string, within, activeWithin time.Duration, limit int) []string {
+	return c.expiringKeys(server+"|", within, activeWithin, limit)
+}
+
+func (c *Cache) expiringKeys(prefix string, within, activeWithin time.Duration, limit int) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
@@ -264,6 +274,9 @@ func (c *Cache) Expiring(within, activeWithin time.Duration, limit int) []string
 	}
 	out := make([]kv, 0, 16)
 	for k, e := range c.m {
+		if prefix != "" && !strings.HasPrefix(k, prefix) {
+			continue
+		}
 		if now.After(e.expiry) || e.expiry.After(deadline) {
 			continue
 		}
@@ -283,7 +296,9 @@ func (c *Cache) Expiring(within, activeWithin time.Duration, limit int) []string
 	return keys
 }
 
-// SplitKey разбирает ключ кэша обратно на имя и тип записи.
+// SplitKey разбирает legacy-ключ `имя|тип`. Оставлен для совместимости с
+// старыми тестами и диагностикой; боевые ключи теперь разбираются через
+// SplitUpstreamKey.
 func SplitKey(key string) (string, uint16, bool) {
 	i := strings.LastIndex(key, "|")
 	if i <= 0 {
@@ -296,9 +311,33 @@ func SplitKey(key string) (string, uint16, bool) {
 	return key[:i], uint16(n), true
 }
 
-// CacheKey — имя и тип в один ключ.
+// CacheKey — legacy-ключ `имя|тип`. Новый код должен использовать
+// UpstreamCacheKey: ответы разных резолверов больше не делят одну ячейку.
 func CacheKey(name string, qtype uint16) string {
 	return name + "|" + strconv.Itoa(int(qtype))
+}
+
+// UpstreamCacheKey — ключ `апстрим|имя|тип`. Именно его использует клиентский
+// путь и прогрев: q9dot и magic теперь пишут в разные слоты.
+func UpstreamCacheKey(server, name string, qtype uint16) string {
+	return server + "|" + name + "|" + strconv.Itoa(int(qtype))
+}
+
+// SplitUpstreamKey разбирает ключ `апстрим|имя|тип`.
+func SplitUpstreamKey(key string) (server, name string, qtype uint16, ok bool) {
+	last := strings.LastIndex(key, "|")
+	if last <= 0 {
+		return "", "", 0, false
+	}
+	first := strings.Index(key[:last], "|")
+	if first <= 0 {
+		return "", "", 0, false
+	}
+	n, err := strconv.Atoi(key[last+1:])
+	if err != nil {
+		return "", "", 0, false
+	}
+	return key[:first], key[first+1 : last], uint16(n), true
 }
 
 // Purge выбрасывает только просроченные.

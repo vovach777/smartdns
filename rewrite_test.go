@@ -77,7 +77,7 @@ func TestRewritePatchesName(t *testing.T) {
 	if len(resp.Answer) == 0 || resp.Answer[0].Header().Name != "workbuddy.ch." {
 		t.Fatalf("владелец записи %v, ждали workbuddy.ch.", resp.Answer)
 	}
-	if hit := a.cache.Get(CacheKey("workbuddy.ch", dns.TypeA)); hit == nil {
+	if hit := a.cache.Get(UpstreamCacheKey("q9", "workbuddy.ch", dns.TypeA)); hit == nil {
 		t.Fatal("ответ не закэширован под исходным именем")
 	}
 }

@@ -55,3 +55,41 @@ func TestBlockUpstreamOrdinary(t *testing.T) {
 		t.Fatal("1.1.1.1 принят за заглушку")
 	}
 }
+
+// Ответы разных резолверов не должны перезаписывать друг друга.
+func TestCacheIsolatedByUpstream(t *testing.T) {
+	cache := NewCache(defaultConfig().Cache)
+	name := "split.example"
+	mk := func(ip string) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion(dns.Fqdn(name), dns.TypeA)
+		m.Answer = []dns.RR{testRR(name+".", ip, 300)}
+		return m
+	}
+	q9 := UpstreamCacheKey("q9", name, dns.TypeA)
+	magic := UpstreamCacheKey("magic", name, dns.TypeA)
+	ip := func(key string) string {
+		m := cache.Get(key)
+		if m == nil {
+			return ""
+		}
+		return answerIP(m, dns.TypeA)
+	}
+
+	cache.Put(q9, mk("203.0.113.1"))
+	cache.Put(magic, mk("203.0.113.2"))
+	if got := ip(q9); got != "203.0.113.1" {
+		t.Fatalf("q9: %q, ждали 203.0.113.1", got)
+	}
+	if got := ip(magic); got != "203.0.113.2" {
+		t.Fatalf("magic: %q, ждали 203.0.113.2", got)
+	}
+
+	cache.Refresh(magic, mk("203.0.113.9"))
+	if got := ip(q9); got != "203.0.113.1" {
+		t.Fatalf("прогрев magic перезаписал q9: %q", got)
+	}
+	if got := ip(magic); got != "203.0.113.9" {
+		t.Fatalf("magic не обновился: %q", got)
+	}
+}

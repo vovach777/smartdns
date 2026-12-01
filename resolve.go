@@ -3,7 +3,6 @@ package main
 import (
 	"log"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +21,6 @@ type App struct {
 	// закрывается при подмене конфига, чтобы старые горулины прогрева
 	// не висели и не долбили уже несуществующие апстримы.
 	warmStop chan struct{}
-
-	// очередь записей кэша, взятых на актуализацию.
-	pfMu    sync.Mutex
-	pfQueue []string
 }
 
 func NewApp(cfg *Config) (*App, error) {
@@ -112,7 +107,7 @@ func (a *App) tickFor(u *upstream) func() {
 		if cfg == nil {
 			return
 		}
-		name, qtype := a.nextTarget(cfg)
+		name, qtype := a.nextTarget(cfg, u.name)
 		if name == "" {
 			return
 		}
@@ -131,7 +126,7 @@ func (a *App) tickFor(u *upstream) func() {
 			stripIPv6(resp)
 		}
 		if cfg.Cache.Enabled && cache != nil {
-			cache.Refresh(CacheKey(name, qtype), resp)
+			cache.Refresh(UpstreamCacheKey(u.name, name, qtype), resp)
 		}
 		if cfg.Verbose {
 			log.Printf("ОБНОВИЛ %-5s %-34s <- %s", dns.TypeToString[qtype], name, u.name)
@@ -139,26 +134,22 @@ func (a *App) tickFor(u *upstream) func() {
 	}
 }
 
-// nextTarget — что спросить следующим: запись кэша, которой осталось жить
-// меньше двух интервалов прогрева; если таких нет — холостое имя из конфига.
-func (a *App) nextTarget(cfg *Config) (string, uint16) {
+// nextTarget — что спросить следующим: запись этого апстрима, которой осталось
+// жить меньше двух интервалов прогрева; если таких нет — холостое имя из конфига.
+// Разделение по server обязательно: иначе тик q9dot обновлял бы слот magic и
+// наоборот.
+func (a *App) nextTarget(cfg *Config, server string) (string, uint16) {
 	_, _, cache := a.snapshot()
 	if cfg.Prefetch && cache != nil {
-		a.pfMu.Lock()
-		if len(a.pfQueue) == 0 {
-			within := 2 * cfg.warmDur
-			if within < 10*time.Second {
-				within = 10 * time.Second
+		within := 2 * cfg.warmDur
+		if within < 10*time.Second {
+			within = 10 * time.Second
+		}
+		keys := cache.ExpiringForServer(server, within, prefetchActiveWindow, prefetchBatch)
+		if len(keys) > 0 {
+			if _, name, qtype, ok := SplitUpstreamKey(keys[0]); ok {
+				return name, qtype
 			}
-			a.pfQueue = cache.Expiring(within, prefetchActiveWindow, prefetchBatch)
-		}
-		var key string
-		if len(a.pfQueue) > 0 {
-			key, a.pfQueue = a.pfQueue[0], a.pfQueue[1:]
-		}
-		a.pfMu.Unlock()
-		if name, qtype, ok := SplitKey(key); ok {
-			return name, qtype
 		}
 	}
 	return cfg.WarmName, dns.TypeA
@@ -211,6 +202,21 @@ func (a *App) handle(network string) dns.HandlerFunc {
 	}
 }
 
+// cacheHitForChain ищет ответ только среди апстримов текущей цепочки.
+// Ключ включает имя апстрима: ответ q9dot больше не может выдать себя за
+// ответ magic (и наоборот).
+func cacheHitForChain(cache *Cache, chain []string, name string, qtype uint16) *dns.Msg {
+	if cache == nil {
+		return nil
+	}
+	for _, srv := range chain {
+		if hit := cache.Get(UpstreamCacheKey(srv, name, qtype)); hit != nil {
+			return hit
+		}
+	}
+	return nil
+}
+
 // resolveQuery — вся логика одного запроса: hosts, кэш, цепочка с
 // отбраковкой. Возвращает готовый ответ или nil (клиенту не отвечаем).
 // Вызывается и из DNS-слушателей (udp/tcp), и из DoH-обработчика —
@@ -226,7 +232,6 @@ func (a *App) resolveQuery(r *dns.Msg, network string) *dns.Msg {
 		origFqdn := q.Name
 		origName := strings.ToLower(strings.TrimSuffix(q.Name, "."))
 		name := origName
-		key := name + "|" + strconv.Itoa(int(q.Qtype))
 
 		// 1. Статические подмены из секции hosts.
 		if v, ok := cfg.hostValue(name); ok {
@@ -264,12 +269,14 @@ func (a *App) resolveQuery(r *dns.Msg, network string) *dns.Msg {
 			return m
 		}
 
-		// 3. Кэш.
-		if cfg.Cache.Enabled && cache != nil {
-			if hit := cache.Get(key); hit != nil {
+		chain := cfg.routeFor(name)
+
+		// 3. Кэш: смотрим только слоты апстримов из текущей цепочки.
+		if cfg.Cache.Enabled {
+			if hit := cacheHitForChain(cache, chain, origName, q.Qtype); hit != nil {
 				hit.Id = r.Id
 				if cfg.Verbose {
-					log.Printf("КЭШ     %-5s %-34s", dns.TypeToString[q.Qtype], name)
+					log.Printf("КЭШ     %-5s %-34s", dns.TypeToString[q.Qtype], origName)
 				}
 				return hit
 			}
@@ -278,7 +285,7 @@ func (a *App) resolveQuery(r *dns.Msg, network string) *dns.Msg {
 		// 4. Цепочка: первый сервер, чей ответ не отбракован, и есть ответ.
 		// Внутри — отлов по адресу: правило может переспросить ответ
 		// другой цепочкой (см. exchangeChain).
-		res := a.exchangeChain(rq, network, cfg.routeFor(name), cfg, ups, q.Qtype, name, map[string]bool{})
+		res := a.exchangeChain(rq, network, chain, cfg, ups, q.Qtype, name, map[string]bool{})
 		resp, usedBad, trace := res.resp, res.usedBad, res.trace
 
 		if resp == nil {
@@ -304,7 +311,7 @@ func (a *App) resolveQuery(r *dns.Msg, network string) *dns.Msg {
 			restoreName(resp, dns.Fqdn(name), origFqdn)
 		}
 		if cfg.Cache.Enabled && cache != nil && !usedBad {
-			cache.Put(key, resp)
+			cache.Put(UpstreamCacheKey(res.server, origName, q.Qtype), resp)
 		}
 		resp.Id = r.Id
 
@@ -329,8 +336,9 @@ func (a *App) resolveQuery(r *dns.Msg, network string) *dns.Msg {
 // chainResult — итог одного прохода по цепочке.
 type chainResult struct {
 	resp    *dns.Msg
-	usedBad bool // отдали последний отбракованный: кэшировать нельзя
-	caught  bool // сработало catch-правило, ответ пришёл из переспроса
+	server  string // апстрим, который реально дал ответ (нужен для ключа кэша)
+	usedBad bool   // отдали последний отбракованный: кэшировать нельзя
+	caught  bool   // сработало catch-правило, ответ пришёл из переспроса
 	trace   []step
 }
 
@@ -365,7 +373,7 @@ func (a *App) exchangeChain(r *dns.Msg, network string, chain []string, cfg *Con
 		// заглушка — это решение, а не мусор: её код не отбраковываем
 		if u.block {
 			out.trace = append(out.trace, step{srv, "block", dns.RcodeToString[u.blockRcode]})
-			out.resp = m
+			out.resp, out.server = m, srv
 			return out
 		}
 		if rule, ip := cfg.catchMatch(m, used); rule != nil {
@@ -376,7 +384,7 @@ func (a *App) exchangeChain(r *dns.Msg, network string, chain []string, cfg *Con
 			if sub.resp != nil && !sub.usedBad {
 				log.Printf("ОТЛОВ   %-5s %-34s %-18s %s -> %s OK",
 					dns.TypeToString[qtype], name, ip.String(), rule.Name, strings.Join(rule.Chain, ","))
-				out.resp, out.caught = sub.resp, true
+				out.resp, out.caught, out.server = sub.resp, true, sub.server
 				return out
 			}
 			log.Printf("ОТЛОВ   %-5s %-34s %-18s %s -> %s не помог, продолжаю исходную цепочку",
@@ -389,7 +397,7 @@ func (a *App) exchangeChain(r *dns.Msg, network string, chain []string, cfg *Con
 			continue
 		}
 		out.trace = append(out.trace, step{srv, "ok", ""})
-		out.resp = m
+		out.resp, out.server = m, srv
 		return out
 	}
 
@@ -404,14 +412,14 @@ func (a *App) exchangeChain(r *dns.Msg, network string, chain []string, cfg *Con
 			if sub.resp != nil && !sub.usedBad {
 				log.Printf("ОТЛОВ   %-5s %-34s %-18s %s -> %s OK",
 					dns.TypeToString[qtype], name, ip.String(), rule.Name, strings.Join(rule.Chain, ","))
-				out.resp, out.caught = sub.resp, true
+				out.resp, out.caught, out.server = sub.resp, true, sub.server
 				return out
 			}
 			log.Printf("ОТЛОВ   %-5s %-34s %-18s %s -> %s не помог, отдаю как есть",
 				dns.TypeToString[qtype], name, ip.String(), rule.Name, strings.Join(rule.Chain, ","))
 		}
 		// иначе клиент получит SERVFAIL и тоже никуда не пойдёт.
-		out.resp, out.usedBad = lastBad, true
+		out.resp, out.usedBad, out.server = lastBad, true, lastBadSrv
 	}
 	return out
 }

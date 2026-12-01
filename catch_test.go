@@ -215,7 +215,7 @@ func TestCatchRetryCachesGoodAnswer(t *testing.T) {
 		t.Fatalf("ответ %q, ждали 203.0.113.7", got)
 	}
 
-	hit := a.cache.Get(CacheKey("blocked.example", dns.TypeA))
+	hit := a.cache.Get(UpstreamCacheKey("good", "blocked.example", dns.TypeA))
 	if hit == nil {
 		t.Fatal("пойманный ответ не закэширован")
 	}
@@ -253,7 +253,7 @@ func TestCatchLoopTerminates(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("похоже на петлю: ответа нет за 5 с")
 	}
-	if hit := a.cache.Get(CacheKey("loop.example", dns.TypeA)); hit != nil {
+	if hit := a.cache.Get(UpstreamCacheKey("bad", "loop.example", dns.TypeA)); hit != nil {
 		t.Fatal("поганый ответ попал в кэш")
 	}
 }
