@@ -147,3 +147,37 @@ func TestBuildDomainSetIncludeAndAttrs(t *testing.T) {
 		t.Errorf("SkippedUnsupported = %d, want 1", set.SkippedUnsupported)
 	}
 }
+
+// Локальный набор из geoip_dir должен адресоваться явно: "dir@имя".
+// Без неймспейса resolveGeoSrc отдаёт первый сетевой источник и фильтр
+// молча не срабатывает.
+func TestAnswerGeoipDirRef(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dnsresolvers.txt"), []byte("1.1.1.0/24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := defaultConfig()
+	c.GeoipDir = dir
+	c.Servers = map[string]string{"q9": "1.1.1.1"}
+	c.Routes = []Route{{Match: []string{"*"}, Chain: []string{"q9"}}}
+	c.AnswerGeoip = []AnswerRule{{Set: "dir@dnsresolvers", Action: "nxdomain"}}
+	if err := c.loadGeoip(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.validate(); err != nil {
+		t.Fatalf("ссылка dir@имя не прошла проверку: %v", err)
+	}
+	m := new(dns.Msg)
+	m.SetQuestion("x.example.", dns.TypeA)
+	m.Response = true
+	m.Answer = append(m.Answer, &dns.A{
+		Hdr: dns.RR_Header{Name: "x.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.ParseIP("1.1.1.1"),
+	})
+	if !c.applyAnswerGeoip(m) {
+		t.Fatal("фильтр по локальному набору не сработал")
+	}
+	if m.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcode=%d, want NXDOMAIN", m.Rcode)
+	}
+}

@@ -10,3 +10,6 @@
 *.test
 *.out
 /var/log/smartdns.log
+
+# артефакты сборки
+/dist/

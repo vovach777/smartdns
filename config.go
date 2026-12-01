@@ -408,6 +408,22 @@ func parseGeoSetRef(v string) (src, name string, err error) {
 // geoSrc — источник по имени.
 func (c *Config) geoSrc(name string) *geoSourceResolved {
 	name = strings.ToLower(strings.TrimSpace(name))
+	// "dir" — не запись из geo.sources, а локальные каталоги
+	// geosite_dir/geoip_dir. Ссылаться на них нужно явно ("dir@имя"),
+	// иначе первым источником окажется сетевой и набор не найдётся.
+	if name == geoDirSrc {
+		s := &geoSourceResolved{name: geoDirSrc}
+		if strings.TrimSpace(c.GeositeDir) != "" {
+			s.geosite = []string{geoDirSrc}
+		}
+		if strings.TrimSpace(c.GeoipDir) != "" {
+			s.geoip = []string{geoDirSrc}
+		}
+		if len(s.geosite) == 0 && len(s.geoip) == 0 {
+			return nil
+		}
+		return s
+	}
 	for _, s := range c.geoSrcs {
 		if s.name == name {
 			return s
